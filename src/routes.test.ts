@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import type { IncomingMessage } from 'node:http'
 import type { SkillDefinition, SkillSummary } from '@deepseek-ai/dsh-skill'
+import type { HostConnectionHandle } from '@deepseek-ai/dsh-client-connection'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { hostTrustFence, makeRoutes, type SkillHubRouteDeps } from './routes.ts'
 import { hashSkillAt } from './skillfs.ts'
@@ -544,6 +545,22 @@ describe('skill-hub routes', () => {
     expect(fence(fakeReq('GET', '/'))).toBeUndefined()
     expect(fence(remote)).toBe(403)
     expect(misses).toBe(1)
+  })
+
+  it('hostTrustFence: prefers Connection requestRejection when the hook exists', () => {
+    // 有 Connection 钩子时直接用宿主的 /api 围栏，不回落 loopback，也不报 missing。
+    const seen: Array<string | undefined> = []
+    const connection = {
+      requestRejection: (request: { headers: Record<string, string | undefined> }) => {
+        seen.push(request.headers.host)
+        return 401 as const
+      },
+    }
+    let misses = 0
+    const fence = hostTrustFence(() => connection as unknown as HostConnectionHandle, () => { misses += 1 })
+    expect(fence(fakeReq('GET', '/'))).toBe(401)
+    expect(seen).toEqual(['127.0.0.1:3080'])
+    expect(misses).toBe(0)
   })
 
   it('serves the catalog with writable flags and diagnostics', async () => {

@@ -234,6 +234,7 @@
   "license": "MIT",
   "scripts": {
     "build": "tsc -p tsconfig.build.json && tsdown",
+    "prepublishOnly": "npm run build",
     "bundle": "tsdown",
     "watch": "tsdown --watch",
     "typecheck": "tsc --noEmit",

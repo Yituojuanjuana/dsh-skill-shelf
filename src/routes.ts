@@ -38,10 +38,13 @@ export type { RouteFence } from './routes/http.ts'
 /**
  * Build the family's trust fence from the host's `/api` model.
  *
- * `ctx.connection.requestRejection` is the documented hook for fencing another
- * Web route; with no Connection service (a webserver-only composition, or a
- * unit test) the literal-loopback check stands in, so the fallback is the old
- * behaviour rather than an open route family.
+ * Prefer `ctx.connection.requestRejection` — the host's own fence for the
+ * `/api` tree (loopback, the listener's bind address, every `--trusted-host`
+ * authority, then the browser session) — and fall back to the literal-loopback
+ * check only when the Connection service exposes no such hook: the hook was
+ * removed in DSH 0.2.3, and a webserver-only composition (or a unit test)
+ * mounts no Connection service at all. The fallback is the old behaviour
+ * rather than an open route family.
  *
  * The service is read **per request**, not once at mount: plugins start in
  * composition order, so a one-shot read at `apply()` time would latch the
@@ -51,17 +54,17 @@ export type { RouteFence } from './routes/http.ts'
  * without that signal the fallback would silently reproduce issue #17 after
  * any future upstream rename of the service.
  * @param read - resolves `ctx.connection`, or `undefined` when absent.
- * @param onMissing - called once, the first time the service reads absent.
+ * @param onMissing - called once, the first time the service reads absent
+ *   (or exposes no `requestRejection` hook).
  * @returns the fence every route in this family runs first.
  */
-export function hostTrustFence(_read: () => HostConnectionHandle | undefined, onMissing?: () => void): RouteFence {
-  // The hub routes are served by the local Desktop GUI on loopback only.
-  // ctx.connection's source-filter API is version-fragile (requestRejection
-  // removed in 0.2.3; admit() rejects same-origin GUI requests in some
-  // compositions). A self-contained loopback check (remoteAddress + Host +
-  // Origin) is correct here and has no cross-version coupling.
+export function hostTrustFence(read: () => HostConnectionHandle | undefined, onMissing?: () => void): RouteFence {
   let missingReported = false
   return (request) => {
+    const connection = read()
+    if (connection !== undefined && typeof connection.requestRejection === 'function') {
+      return connection.requestRejection(request)
+    }
     if (!missingReported) { missingReported = true; onMissing?.() }
     return loopbackOnlyFence(request)
   }
