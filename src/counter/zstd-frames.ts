@@ -64,6 +64,13 @@ export function zstdFrameOffsets(buffer: Buffer): number[] {
   while (offset < buffer.length) {
     const length = zstdFrameLength(buffer, offset)
     if (length === 0) {
+      // 这个位置是帧魔数、但帧头/块头解析不出来 —— 典型是**损坏帧**。
+      // 必须把它记为一个帧起点，否则它会和前一个健康帧被切进同一片，
+      // 解压时一起失败，把好帧的数据也连累丢掉（实测：first+corrupt 合片
+      // → 解压抛错 → first 消失，只剩 last）。
+      // 若这里只是压缩数据内部的假魔数，多记一个起点也无害：该片解压会
+      // 失败并被跳过，不会污染其它帧。
+      if (buffer.readUInt32LE(offset) === ZSTD_MAGIC) offsets.push(offset)
       const next = nextMagic(buffer, offset + 1)
       if (next === -1) break
       offset = next
