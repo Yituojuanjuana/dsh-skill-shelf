@@ -18,6 +18,7 @@ const PANEL = readFileSync(join(HERE, 'SkillHubPanel.tsx'), 'utf8')
 const WORKSPACE = readFileSync(join(HERE, 'WorkspaceView.tsx'), 'utf8')
 const CATALOG = readFileSync(join(HERE, 'hooks', 'useCatalogFlow.ts'), 'utf8')
 const HUB = readFileSync(join(HERE, 'useSkillHub.ts'), 'utf8')
+const PREFERENCES = readFileSync(join(HERE, 'preferences.ts'), 'utf8')
 
 describe('workspace page renders exactly one filter bar', () => {
   it('the panel-level filter bar is gated on the workspace tab', () => {
@@ -63,17 +64,21 @@ describe('workspace filter bar has the five controls in order', () => {
 })
 
 describe('general page defaults', () => {
+  // 默认值已从各 hook 的 useState 迁到 preferences.ts 的 DEFAULT_PREFERENCES；
+  // 这里同时钉住「默认值本身」和「hook 确实从这个集中来源取」。
   it('category defaults to by-location', () => {
-    // generalView 的初始值必须是 'location'（定义在 useSkillHub）。
-    expect(HUB).toMatch(/useState<GeneralView>\('location'\)/)
+    expect(PREFERENCES).toMatch(/generalView: 'location'/)
+    expect(HUB).toMatch(/usePreference\('generalView'\)/)
   })
 
   it('status defaults to enabled', () => {
-    expect(CATALOG).toMatch(/useState<SkillStatusFilter>\('enabled'\)/)
+    expect(PREFERENCES).toMatch(/statusFilter: 'enabled'/)
+    expect(CATALOG).toMatch(/usePreference\('statusFilter'\)/)
   })
 
   it('sort defaults to uses (by call count)', () => {
-    expect(CATALOG).toMatch(/useState<SortKey>\('uses'\)/)
+    expect(PREFERENCES).toMatch(/sortKey: 'uses'/)
+    expect(CATALOG).toMatch(/usePreference\('sortKey'\)/)
   })
 })
 
@@ -96,7 +101,8 @@ describe('category segmented control has exactly three options', () => {
   })
 
   it('defaults to location', () => {
-    expect(HUB).toMatch(/useState<GeneralView>\('location'\)/)
+    expect(PREFERENCES).toMatch(/generalView: 'location'/)
+    expect(HUB).toMatch(/usePreference\('generalView'\)/)
   })
 
   it('no longer offers 按用量 as a category', () => {
@@ -147,7 +153,8 @@ describe('workspace page has five controls including sort', () => {
   })
 
   it('sort defaults to uses', () => {
-    expect(CATALOG).toMatch(/useState<SortKey>\('uses'\)/)
+    expect(PREFERENCES).toMatch(/sortKey: 'uses'/)
+    expect(CATALOG).toMatch(/usePreference\('sortKey'\)/)
   })
 })
 

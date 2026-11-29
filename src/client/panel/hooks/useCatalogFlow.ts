@@ -14,8 +14,9 @@ import type {
 } from '../../../protocol.ts'
 import type { SkillHubApi } from '../../api.ts'
 import { errorMessage, tt } from '../../helpers.ts'
-import { filterSkillsByQuery, filterSkillsByStatus, sortSkills, usageTotal, type InvocationFilter, type SkillStatusFilter, type SortKey } from '../../grouping.ts'
+import { filterSkillsByQuery, filterSkillsByStatus, sortSkills, usageTotal, type SkillStatusFilter } from '../../grouping.ts'
 import { runFlow, type FlowNotices, type UsesMap } from './shared.ts'
+import { usePreference } from '../preferences.ts'
 
 export type { SkillStatusFilter }
 
@@ -46,7 +47,7 @@ export function useCatalogFlow(
     mounted.current = true
     return () => { mounted.current = false }
   }, [])
-  const [search, setSearch] = useState('')
+  const [search, setSearch] = usePreference('search')
   /** 工作区（项目）路径；空 = 只看用户级技能。 */
   const [workspace, setWorkspace] = useState('')
   /** 工作区默认值是否已经初始化过（只生效一次，避免轮询覆盖用户选择）。 */
@@ -60,11 +61,11 @@ export function useCatalogFlow(
   const [formBusy, setFormBusy] = useState(false)
   const [formMessage, setFormMessage] = useState<{ kind: 'error' | 'success'; text: string } | null>(null)
   const [fixingPaths, setFixingPaths] = useState<ReadonlySet<string>>(new Set())
-  const [invocationFilter, setInvocationFilter] = useState<InvocationFilter>('all')
+  const [invocationFilter, setInvocationFilter] = usePreference('invocationFilter')
   // 状态默认「启用」：面板主要用途是看当前生效的技能，
   // 一进来就混进一堆停用项反而要先手动筛一次。
-  const [statusFilter, setStatusFilter] = useState<SkillStatusFilter>('enabled')
-  const [sortKey, setSortKey] = useState<SortKey>('uses')
+  const [statusFilter, setStatusFilter] = usePreference('statusFilter')
+  const [sortKey, setSortKey] = usePreference('sortKey')
 
   const autoCollapsedPersonal = useRef(false)
   /**

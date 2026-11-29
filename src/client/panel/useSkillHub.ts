@@ -16,6 +16,7 @@ import { useGroupFlow } from './hooks/useGroupFlow.ts'
 import { useSourceFlow } from './hooks/useSourceFlow.ts'
 import { useMarketFlow } from './hooks/useMarketFlow.ts'
 import { markAutoChecked, POLL_MS, shouldAutoCheck, SLOW_POLL_MS, type FlowNotices } from './hooks/shared.ts'
+import { usePreference } from './preferences.ts'
 
 /** The hook's result: the panel's complete state + action surface. */
 export type SkillHubState = ReturnType<typeof useSkillHub>
@@ -53,16 +54,16 @@ export function useSkillHub(api: SkillHubApi) {
 
   // ------------------------------------------------------------ view state
   // 纯视图状态：不触发数据加载，只影响渲染。
-  const [tab, setTab] = useState<SkillTab>('general')
+  const [tab, setTab] = usePreference('tab')
   // 默认「按目录」：调用量已经并入每行的日/周/总，「按调用量」这个独立视图
   // 只是把同一批技能按次数重排一遍，和「按目录」比没有额外信息。
-  const [generalView, setGeneralView] = useState<GeneralView>('location')
+  const [generalView, setGeneralView] = usePreference('generalView')
   /**
    * 分组视图里**展开**的分组（key 为 tag:<id>、col:<name>、role:<id> 或 project 树键）。
    * 默认空集合 = 所有卡片收起：技能多的时候先看分组标题比先看一屏行有用，
    * 展开哪个由用户自己点。
    */
-  const [expandedGroups, setExpandedGroups] = useState<ReadonlySet<string>>(new Set())
+  const [expandedGroups, setExpandedGroups] = usePreference('expandedGroups')
   /** 项目级三级树里已细分（按 .dsh/.agents）的项目键。 */
   const [subdividedProjects, setSubdividedProjects] = useState<ReadonlySet<string>>(new Set())
   const [showLegend, setShowLegend] = useState(false)
