@@ -36,6 +36,13 @@ export interface SkillHubRouteDeps {
    * (`ctx.connection.requestRejection`); absent falls back to literal loopback.
    */
   fence?: RouteFence
+  /**
+   * Strict fence for state-changing requests (POST). Production passes the
+   * host-authenticated write fence from `hostTrustFences`. When absent, `createRoute`
+   * falls back to `fence` — but production MUST supply this so a loopback-only
+   * address can never authorize an install/import/delete (issue #853).
+   */
+  writeFence?: RouteFence
   /** DSH home override (tests isolate the writable roots; defaults to ~/.dsh). */
   home?: string
   /**

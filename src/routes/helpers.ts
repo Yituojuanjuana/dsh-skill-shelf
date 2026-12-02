@@ -135,14 +135,22 @@ function enqueueMutation<T>(task: () => Promise<T>): Promise<T> {
  * literal-loopback check stands in.
  */
 export function createRoute(deps: SkillHubRouteDeps, spec: RouteSpec): WebRoute {
-  const fence = deps.fence ?? loopbackOnlyFence
+  const readFence = deps.fence ?? loopbackOnlyFence
+  // 写操作走独立围栏：生产接线必须提供 `writeFence`，这样安装/导入/删除
+  // 只能由宿主认证放行；缺钩子时它返回 403 并写明原因。
+  const writeFence = deps.writeFence ?? readFence
   return {
     kind: spec.kind ?? 'exact',
     path: spec.path,
     handler: async (req, res) => {
-      const rejection = fence(req)
+      // POST = 写；GET = 读。用方法而不是逐个路由标注，保证新写路由不会漏围栏。
+      const isWrite = req.method === 'POST'
+      const rejection = (isWrite ? writeFence : readFence)(req)
       if (rejection !== undefined) {
-        writeError(res, rejection, rejection === 401 ? 'unauthorized: browser session required' : 'forbidden: untrusted authority')
+        const message = isWrite && rejection === 403 && deps.writeFence !== undefined
+          ? 'host authentication unavailable; write rejected'
+          : rejection === 401 ? 'unauthorized: browser session required' : 'forbidden: untrusted authority'
+        writeError(res, rejection, message)
         return
       }
       if (!spec.methods.includes(req.method as 'GET' | 'POST')) {

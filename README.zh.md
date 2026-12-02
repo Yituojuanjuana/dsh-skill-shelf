@@ -83,7 +83,7 @@ GitHub 仓库 ──扫描/导入──▶ ~/.dsh/skills
                   /api/skill-shelf/* ──▶ 面板（设置 → 技能书架）
 ```
 
-宿主仅用 `ctx.skills.snapshot/get`、`ctx.webServer.register`、`ctx.systemPrompt.section`。路由走 dsh 自身的 `/api` 信任栅栏（回环 / 监听器绑定地址 / `--trusted-host`），JSON；**写接口（POST）另要求 `x-dsh-skill-shelf: 1` 头** —— 跨站页面伪造不出自定义头，同源请求不触发预检所以不增加往返。provider 注册在全局技能层，并在每个 live agent 的技能层再注册一次（比 preset 层更近），使模型调用覆盖能盖过宿主原生条目。
+宿主仅用 `ctx.skills.snapshot/get`、`ctx.webServer.register`、`ctx.systemPrompt.section`。所有路由均为 JSON。**读接口（GET）** 走 dsh 自身的 `/api` 信任栅栏（`ctx.connection.requestRejection`；Connection 服务缺失时回落回环，保证反代下的只读页面仍可打开）。**写接口（POST —— 安装 / 导入 / 同步 / 删除 / 开关 / 回收站 / 新建 / 更新）必须由宿主认证**：优先 `ctx.connection.requestRejection`，无此钩子时再试 `admit` / `admitConnection`；回环地址、监听器绑定地址、`--trusted-host` 都**不是身份**，绝不用于放行状态变更。宿主未提供任何鉴权钩子时，写请求直接返回 `403 {"error":"host authentication unavailable; write rejected"}` —— 失败即拒绝，绝不按地址放行。写接口另要求 `x-dsh-skill-shelf: 1` 头（跨站页面伪造不出自定义头，同源请求不触发预检所以不增加往返）。provider 注册在全局技能层，并在每个 live agent 的技能层再注册一次（比 preset 层更近），使模型调用覆盖能盖过宿主原生条目。
 
 ## HTTP API
 

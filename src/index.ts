@@ -23,7 +23,7 @@ import type {} from '@deepseek-ai/dsh-session-query'
 import type {} from '@deepseek-ai/dsh-settings'
 import { CONFIG_FIELDS, HUB_CONFIG_DEFAULTS, HUB_ENTRY_ID, HEX_COLOR_RE, resolveHubConfig, type HubConfig } from './protocol.ts'
 import { SkillHubProvider } from './provider.ts'
-import { hostTrustFence, lazyEvolution, makeRoutes } from './routes.ts'
+import { hostTrustFences, lazyEvolution, makeRoutes } from './routes.ts'
 import { wireEvolution, routeFromContext } from './evolution/wiring.ts'
 import { BUSINESS_WORKSPACE_HINTS } from './evolution/engine.ts'
 import { workspaceEntries } from './routes/catalog-data.ts'
@@ -592,14 +592,21 @@ export function apply(ctx: Context, config?: Config): void {
   const disposers = makeRoutes({
             skills: ctx.skills,
             store,
-            // The host's own `/api` trust fence (loopback ∪ bind address ∪
-            // --trusted-host ∪ browser session). Read per request: Connection
-            // may be provided after this plugin starts, and a one-shot read here
-            // would latch the literal-loopback fallback for the whole process.
-            fence: hostTrustFence(
-              () => ctx.get('connection'),
-              () => ctx.logger.warn('[dsh-skill-shelf] Connection service absent: routes fall back to literal-loopback; reverse-proxy deployments will 403 until it mounts'),
-            ),
+            // Read: the host's own /api fence with a loopback fallback so a
+            // reverse-proxied read-only page still opens.
+            // Write: STRICT — the host must authenticate (requestRejection,
+            // then admit/admitConnection). No address-based fallback at all:
+            // without a host auth hook the write is rejected with 403.
+            // Both read `connection` per request because plugins start in
+            // composition order and a one-shot read would latch "absent".
+            ...(() => {
+              const fences = hostTrustFences(
+                () => ctx.get('connection'),
+                () => ctx.logger.warn('[dsh-skill-shelf] Connection service absent: read routes fall back to literal-loopback; reverse-proxy deployments will 403 until it mounts'),
+                (reason) => ctx.logger.warn('[dsh-skill-shelf] write auth unavailable: ' + reason),
+              )
+              return { fence: fences.read, writeFence: fences.write }
+            })(),
             invalidate: () => {
               for (const control of providerControls) control.invalidate()
             },

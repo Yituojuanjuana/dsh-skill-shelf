@@ -36,38 +36,103 @@ export { unavailableEvolution, lazyEvolution } from './routes/evolution.ts'
 export type { RouteFence } from './routes/http.ts'
 
 /**
- * Build the family's trust fence from the host's `/api` model.
+ * Build the family's trust fences from the host's `/api` model.
  *
- * Prefer `ctx.connection.requestRejection` — the host's own fence for the
- * `/api` tree (loopback, the listener's bind address, every `--trusted-host`
- * authority, then the browser session) — and fall back to the literal-loopback
- * check only when the Connection service exposes no such hook: the hook was
- * removed in DSH 0.2.3, and a webserver-only composition (or a unit test)
- * mounts no Connection service at all. The fallback is the old behaviour
- * rather than an open route family.
+ * Two fences, deliberately different:
  *
- * The service is read **per request**, not once at mount: plugins start in
- * composition order, so a one-shot read at `apply()` time would latch the
- * fallback whenever this plugin happens to come up before Connection. A
- * persistent absence is almost certainly an upstream composition change rather
- * than a transient startup order, so the first miss fires `onMissing` once —
- * without that signal the fallback would silently reproduce issue #17 after
- * any future upstream rename of the service.
+ *  - **read** — prefer `ctx.connection.requestRejection` (the host's own
+ *    `/api` trust decision), fall back to the literal-loopback check when the
+ *    Connection service is absent. A reverse-proxied read-only page must keep
+ *    working, so read keeps the historical fallback.
+ *
+ *  - **write** — MUST be authenticated by the host. A loopback address, the
+ *    listener's bind address or a `--trusted-host` entry is *not* an identity
+ *    and can never authorize a state change (issue #853, OWNER 2026-12-01).
+ *    Try `requestRejection` first; if the hook is absent try `admit` /
+ *    `admitConnection`, which decode the signed browser/API credential and
+ *    return an active Peer; when neither exists, reject with **403** and the
+ *    body "host authentication unavailable; write rejected".
+ *
+ * The service is read **per request**, not once at mount, because plugins
+ * start in composition order and a one-shot read would latch "absent"
+ * forever when this plugin comes up before Connection. The first write-hook
+ * miss fires `onMissingWrite` once with a diagnostic reason so an upstream
+ * rename is visible in the log rather than silently turning every write into
+ * a 403.
+ *
  * @param read - resolves `ctx.connection`, or `undefined` when absent.
- * @param onMissing - called once, the first time the service reads absent
- *   (or exposes no `requestRejection` hook).
- * @returns the fence every route in this family runs first.
+ * @param onMissing - called once when the read fence has to fall back.
+ * @param onMissingWrite - called once when no write auth hook exists.
+ * @returns `{ read, write }` fences.
  */
-export function hostTrustFence(read: () => HostConnectionHandle | undefined, onMissing?: () => void): RouteFence {
-  let missingReported = false
-  return (request) => {
+export function hostTrustFences(
+  read: () => HostConnectionHandle | undefined,
+  onMissing?: () => void,
+  onMissingWrite?: (reason: string) => void,
+): { read: RouteFence; write: RouteFence } {
+  let missingReadReported = false
+  let missingWriteReported = false
+
+  const readFence: RouteFence = (request) => {
     const connection = read()
     if (connection !== undefined && typeof connection.requestRejection === 'function') {
       return connection.requestRejection(request)
     }
-    if (!missingReported) { missingReported = true; onMissing?.() }
+    if (!missingReadReported) { missingReadReported = true; onMissing?.() }
     return loopbackOnlyFence(request)
   }
+
+  const writeFence: RouteFence = (request) => {
+    const connection = read()
+    if (connection === undefined) {
+      if (!missingWriteReported) {
+        missingWriteReported = true
+        onMissingWrite?.('connection service absent; write rejected')
+      }
+      return 403
+    }
+    // 1) Host's own /api fence — 401|403|undefined (undefined = admitted).
+    if (typeof connection.requestRejection === 'function') {
+      return connection.requestRejection(request)
+    }
+    // 2) Signed-credential admission. Both hooks return `{ peer }` on success
+    //    and `{ rejection }` on failure. `admitConnection` additionally hands
+    //    back a `release`, which MUST be called to dispose the API Peer.
+    if (typeof connection.admit === 'function') {
+      const result = connection.admit(request)
+      if (result !== null && typeof result === 'object' && 'rejection' in result) {
+        return typeof result.rejection === 'number' ? result.rejection : 403
+      }
+      return undefined
+    }
+    if (typeof connection.admitConnection === 'function') {
+      const result = connection.admitConnection(request)
+      if (result !== null && typeof result === 'object' && 'rejection' in result) {
+        return typeof result.rejection === 'number' ? result.rejection : 403
+      }
+      // Release the throwaway API Peer synchronously after the verdict is known.
+      if (result !== null && typeof result === 'object' && typeof result.release === 'function') {
+        void result.release().catch(() => { /* 释放失败不影响准入决定 */ })
+      }
+      return undefined
+    }
+    if (!missingWriteReported) {
+      missingWriteReported = true
+      onMissingWrite?.('no host authentication hook (requestRejection/admit/admitConnection) available; write rejected')
+    }
+    return 403
+  }
+
+  return { read: readFence, write: writeFence }
+}
+
+/**
+ * Backwards-compatible read-only fence. Existing callers/tests that only need
+ * the historical behaviour keep working; production wiring uses
+ * {@link hostTrustFences} so writes get the strict path.
+ */
+export function hostTrustFence(read: () => HostConnectionHandle | undefined, onMissing?: () => void): RouteFence {
+  return hostTrustFences(read, onMissing).read
 }
 
 /**

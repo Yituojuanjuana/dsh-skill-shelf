@@ -5,7 +5,7 @@ import type { IncomingMessage } from 'node:http'
 import type { SkillDefinition, SkillSummary } from '@deepseek-ai/dsh-skill'
 import type { HostConnectionHandle } from '@deepseek-ai/dsh-client-connection'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { hostTrustFence, makeRoutes, type SkillHubRouteDeps } from './routes.ts'
+import { hostTrustFence, hostTrustFences, makeRoutes, type SkillHubRouteDeps } from './routes.ts'
 import { hashSkillAt } from './skillfs.ts'
 import { lastMarketCheck, lastSourceCheck } from './routes/route-state.ts'
 import { SkillHubStore, statePath } from './store.ts'
@@ -561,6 +561,77 @@ describe('skill-hub routes', () => {
     expect(fence(fakeReq('GET', '/'))).toBe(401)
     expect(seen).toEqual(['127.0.0.1:3080'])
     expect(misses).toBe(0)
+  })
+
+  /**
+   * issue #853: a write route must NEVER be authorized by address alone.
+   *
+   * 0.6.4 fell back to `loopbackOnlyFence` for both reads and writes when the
+   * Connection service (or its hook) was missing, so a local reverse proxy or
+   * a crafted Host header could drive install/import/delete. The strict write
+   * fence must reject with 403 in that case, while reads keep the fallback.
+   */
+  it('hostTrustFences: no host auth hook → write 403, read still accepts loopback', () => {
+    const reasons: string[] = []
+    const { read, write } = hostTrustFences(() => undefined, undefined, (reason) => { reasons.push(reason) })
+
+    const localGet = fakeReq('GET', SKILL_HUB_API.catalog)
+    expect(read(localGet)).toBeUndefined()       // read fallback intact
+    expect(write(localGet)).toBe(403)            // same address, write refused
+    expect(reasons).toEqual(['connection service absent; write rejected'])
+    expect(write(fakeReq('POST', SKILL_HUB_API.catalog))).toBe(403)
+    // 只报一次，避免每次写都刷日志。
+    expect(reasons).toHaveLength(1)
+  })
+
+  it('hostTrustFences: connection without any auth hook → write 403 with reason', () => {
+    const reasons: string[] = []
+    const connection = { rpc: {}, fetch: {} } as unknown as HostConnectionHandle
+    const { write } = hostTrustFences(() => connection, undefined, (reason) => { reasons.push(reason) })
+    expect(write(fakeReq('POST', SKILL_HUB_API.catalog))).toBe(403)
+    expect(reasons[0]).toContain('no host authentication hook')
+  })
+
+  it('hostTrustFences: requestRejection exists → write uses the host verdict', () => {
+    const seen: Array<string | undefined> = []
+    const connection = {
+      requestRejection: (request: { headers: Record<string, string | undefined> }) => {
+        seen.push(request.headers.host)
+        return 401 as const
+      },
+    } as unknown as HostConnectionHandle
+    const { write } = hostTrustFences(() => connection)
+    expect(write(fakeReq('POST', SKILL_HUB_API.catalog))).toBe(401)
+    expect(seen).toEqual(['127.0.0.1:3080'])
+  })
+
+  it('hostTrustFences: admit hook admits a signed credential and rejects a bad one', () => {
+    let releaseCalls = 0
+    const admitted = {
+      admit: () => ({ peer: {} }),
+      admitConnection: () => ({ peer: {}, release: async () => { releaseCalls += 1 } }),
+    } as unknown as HostConnectionHandle
+    const { write } = hostTrustFences(() => admitted)
+    expect(write(fakeReq('POST', SKILL_HUB_API.catalog))).toBeUndefined()
+    expect(releaseCalls).toBe(0) // admit 先命中，不需要 admitConnection 的 release
+
+    const rejected = { admit: () => ({ rejection: 403 as const }) } as unknown as HostConnectionHandle
+    expect(hostTrustFences(() => rejected).write(fakeReq('POST', SKILL_HUB_API.catalog))).toBe(403)
+  })
+
+  it('createRoute: a POST write with strict writeFence absent host auth returns 403 body', async () => {
+    const strictDeps: SkillHubRouteDeps = {
+      ...deps,
+      fence: hostTrustFence(() => undefined),
+      writeFence: hostTrustFences(() => undefined).write,
+    }
+    const routes = makeRoutes(strictDeps)
+    const writeRoute = routes.find((route) => route.path === SKILL_HUB_API.toggle)
+    expect(writeRoute).toBeDefined()
+    const res = new FakeResponse()
+    await writeRoute!.handler(fakeReq('POST', SKILL_HUB_API.toggle, { name: 'demo-skill', enabled: false }), res as never)
+    expect(res.status).toBe(403)
+    expect((res.json() as ErrorResponse).error).toBe('host authentication unavailable; write rejected')
   })
 
   it('serves the catalog with writable flags and diagnostics', async () => {
