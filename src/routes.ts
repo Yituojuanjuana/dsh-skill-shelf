@@ -49,9 +49,11 @@ export type { RouteFence } from './routes/http.ts'
  *    listener's bind address or a `--trusted-host` entry is *not* an identity
  *    and can never authorize a state change (issue #853, OWNER 2026-12-01).
  *    Try `requestRejection` first; if the hook is absent try `admit` /
- *    `admitConnection`, which decode the signed browser/API credential and
- *    return an active Peer; when neither exists, reject with **403** and the
- *    body "host authentication unavailable; write rejected".
+ *    `admitConnection`, which decode the signed browser/API credential. Those
+ *    branches admit a write ONLY when the result carries a Peer with the host
+ *    owner principal; every unrecognised shape fails closed with **403** and
+ *    the body "host authentication unavailable; write rejected". When no hook
+ *    exists at all, reject with the same 403.
  *
  * The service is read **per request**, not once at mount, because plugins
  * start in composition order and a one-shot read would latch "absent"
@@ -65,6 +67,44 @@ export type { RouteFence } from './routes/http.ts'
  * @param onMissingWrite - called once when no write auth hook exists.
  * @returns `{ read, write }` fences.
  */
+
+/**
+ * The one write-auth decision: true only when an admission result carries a
+ * Peer whose principal is the host owner — the only identity the installed
+ * typert-protocol authorises (`PrincipalMap.owner`, `principal.kind === 'owner'`;
+ * `principalOf` explicitly returns undefined for the owner).
+ *
+ * Everything else fails closed: undefined/null, `{}`, `{peer:{}}`, a Peer with
+ * no `principal`, a non-numeric `rejection`, an unknown principal kind. Named
+ * export so the decision can be tested in isolation from the HTTP fence.
+ */
+export function hasAuthorizedPeer(result: unknown): boolean {
+  if (result === null || typeof result !== 'object') return false
+  const value = result as { rejection?: unknown; peer?: unknown }
+  // Any `rejection` key (numeric or not) means the host refused this request.
+  if ('rejection' in value) return false
+  const peer = value.peer
+  if (peer === null || typeof peer !== 'object') return false
+  const principal = (peer as { principal?: unknown }).principal
+  if (principal === null || typeof principal !== 'object') return false
+  return (principal as { kind?: unknown }).kind === 'owner'
+}
+
+/** Dispose a throwaway Peer from `admitConnection` on both admit and reject. */
+function releaseAdmittedPeer(result: unknown): void {
+  if (result === null || typeof result !== 'object') return
+  const release = (result as { release?: unknown }).release
+  if (typeof release !== 'function') return
+  try {
+    const pending = (release as () => Promise<void> | void)()
+    if (pending !== undefined && typeof (pending as Promise<void>).catch === 'function') {
+      void (pending as Promise<void>).catch(() => { /* release failure does not change the verdict */ })
+    }
+  } catch {
+    /* a synchronous throw from release must not change the verdict */
+  }
+}
+
 export function hostTrustFences(
   read: () => HostConnectionHandle | undefined,
   onMissing?: () => void,
@@ -95,26 +135,22 @@ export function hostTrustFences(
     if (typeof connection.requestRejection === 'function') {
       return connection.requestRejection(request)
     }
-    // 2) Signed-credential admission. Both hooks return `{ peer }` on success
-    //    and `{ rejection }` on failure. `admitConnection` additionally hands
-    //    back a `release`, which MUST be called to dispose the API Peer.
+    // 2) Signed-credential admission. Both hooks succeed only with a Peer
+    //    carrying the owner principal. Every other shape — including an
+    //    undefined/null/{} result, a Peer with no identity, or a non-numeric
+    //    `rejection` — fails closed with 403. `admitConnection` additionally
+    //    hands back a `release`, which MUST be called on both paths to dispose
+    //    the API Peer.
     if (typeof connection.admit === 'function') {
       const result = connection.admit(request)
-      if (result !== null && typeof result === 'object' && 'rejection' in result) {
-        return typeof result.rejection === 'number' ? result.rejection : 403
-      }
-      return undefined
+      return hasAuthorizedPeer(result) ? undefined : 403
     }
     if (typeof connection.admitConnection === 'function') {
       const result = connection.admitConnection(request)
-      if (result !== null && typeof result === 'object' && 'rejection' in result) {
-        return typeof result.rejection === 'number' ? result.rejection : 403
-      }
-      // Release the throwaway API Peer synchronously after the verdict is known.
-      if (result !== null && typeof result === 'object' && typeof result.release === 'function') {
-        void result.release().catch(() => { /* 释放失败不影响准入决定 */ })
-      }
-      return undefined
+      // Release on the reject path too: a refused admission may still have
+      // claimed a throwaway Peer (e.g. duplicate-ownership 409).
+      releaseAdmittedPeer(result)
+      return hasAuthorizedPeer(result) ? undefined : 403
     }
     if (!missingWriteReported) {
       missingWriteReported = true

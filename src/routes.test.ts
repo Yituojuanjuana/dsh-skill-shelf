@@ -5,7 +5,7 @@ import type { IncomingMessage } from 'node:http'
 import type { SkillDefinition, SkillSummary } from '@deepseek-ai/dsh-skill'
 import type { HostConnectionHandle } from '@deepseek-ai/dsh-client-connection'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { hostTrustFence, hostTrustFences, makeRoutes, type SkillHubRouteDeps } from './routes.ts'
+import { hasAuthorizedPeer, hostTrustFence, hostTrustFences, makeRoutes, type SkillHubRouteDeps } from './routes.ts'
 import { hashSkillAt } from './skillfs.ts'
 import { lastMarketCheck, lastSourceCheck } from './routes/route-state.ts'
 import { SkillHubStore, statePath } from './store.ts'
@@ -605,18 +605,111 @@ describe('skill-hub routes', () => {
     expect(seen).toEqual(['127.0.0.1:3080'])
   })
 
-  it('hostTrustFences: admit hook admits a signed credential and rejects a bad one', () => {
-    let releaseCalls = 0
-    const admitted = {
-      admit: () => ({ peer: {} }),
-      admitConnection: () => ({ peer: {}, release: async () => { releaseCalls += 1 } }),
-    } as unknown as HostConnectionHandle
-    const { write } = hostTrustFences(() => admitted)
-    expect(write(fakeReq('POST', SKILL_HUB_API.catalog))).toBeUndefined()
-    expect(releaseCalls).toBe(0) // admit 先命中，不需要 admitConnection 的 release
+  /**
+   * issue #853 / maintainer requirement 2026-12-03: only a Peer whose
+   * principal is the host owner may authorise a write. Everything else —
+   * undefined, {}, a Peer without identity, a non-numeric rejection — fails
+   * closed with 403. The 0.6.5 code only checked `'rejection' in result` and
+   * let every other shape through (fail-open).
+   */
+  const ownerPeer = () => ({
+    id: 'peer-owner',
+    principal: { kind: 'owner' },
+    ctx: {},
+    signal: {},
+    interactions: 'answer',
+    dispose: async () => {},
+  })
 
-    const rejected = { admit: () => ({ rejection: 403 as const }) } as unknown as HostConnectionHandle
-    expect(hostTrustFences(() => rejected).write(fakeReq('POST', SKILL_HUB_API.catalog))).toBe(403)
+  function writeWithAdmit(result: unknown): (req: IncomingMessage) => number | undefined {
+    const connection = { admit: () => result } as unknown as HostConnectionHandle
+    return hostTrustFences(() => connection).write
+  }
+
+  function writeWithAdmitConnection(result: unknown, onRelease?: () => void): (req: IncomingMessage) => number | undefined {
+    const connection = {
+      admitConnection: () => ({
+        ...(result as object),
+        release: async () => { onRelease?.() },
+      }),
+    } as unknown as HostConnectionHandle
+    return hostTrustFences(() => connection).write
+  }
+
+  it('hasAuthorizedPeer: only a Peer with owner principal is admitted', () => {
+    expect(hasAuthorizedPeer({ peer: ownerPeer() })).toBe(true)
+    expect(hasAuthorizedPeer(undefined)).toBe(false)
+    expect(hasAuthorizedPeer(null)).toBe(false)
+    expect(hasAuthorizedPeer({})).toBe(false)
+    expect(hasAuthorizedPeer({ peer: {} })).toBe(false)
+    expect(hasAuthorizedPeer({ peer: { principal: { kind: 'other' } } })).toBe(false)
+    expect(hasAuthorizedPeer({ peer: { principal: {} } })).toBe(false)
+    expect(hasAuthorizedPeer({ rejection: 403 })).toBe(false)
+    expect(hasAuthorizedPeer({ rejection: 'x' })).toBe(false)
+  })
+
+  it('writeFence admit: unknown return shapes all fail closed with 403', () => {
+    const req = () => fakeReq('POST', SKILL_HUB_API.catalog)
+    expect(writeWithAdmit(undefined)(req())).toBe(403)
+    expect(writeWithAdmit(null)(req())).toBe(403)
+    expect(writeWithAdmit({})(req())).toBe(403)
+    expect(writeWithAdmit({ peer: {} })(req())).toBe(403)
+    expect(writeWithAdmit({ peer: { principal: { kind: 'guest' } } })(req())).toBe(403)
+    expect(writeWithAdmit({ rejection: 'x' })(req())).toBe(403)
+    expect(writeWithAdmit({ rejection: 403 })(req())).toBe(403)
+    expect(writeWithAdmit({ rejection: 401, peer: ownerPeer() })(req())).toBe(403)
+  })
+
+  it('writeFence admit: a confirmed owner Peer is admitted (undefined)', () => {
+    expect(writeWithAdmit({ peer: ownerPeer() })(fakeReq('POST', SKILL_HUB_API.catalog))).toBeUndefined()
+  })
+
+  it('writeFence admitConnection: unknown return shapes all fail closed with 403', () => {
+    const req = () => fakeReq('POST', SKILL_HUB_API.catalog)
+    expect(writeWithAdmitConnection(undefined)(req())).toBe(403)
+    expect(writeWithAdmitConnection({})(req())).toBe(403)
+    expect(writeWithAdmitConnection({ peer: {} })(req())).toBe(403)
+    expect(writeWithAdmitConnection({ peer: { principal: { kind: 'guest' } } })(req())).toBe(403)
+    expect(writeWithAdmitConnection({ rejection: 'x' })(req())).toBe(403)
+    expect(writeWithAdmitConnection({ rejection: 409 })(req())).toBe(403)
+  })
+
+  it('writeFence admitConnection: confirmed owner Peer admitted, release called on both paths', () => {
+    let released = 0
+    const onRelease = () => { released += 1 }
+    expect(writeWithAdmitConnection({ peer: ownerPeer() }, onRelease)(fakeReq('POST', SKILL_HUB_API.catalog))).toBeUndefined()
+    expect(released).toBe(1)
+    // Reject path used to leak the throwaway Peer; it must release too.
+    expect(writeWithAdmitConnection({ rejection: 403 }, onRelease)(fakeReq('POST', SKILL_HUB_API.catalog))).toBe(403)
+    expect(released).toBe(2)
+    expect(writeWithAdmitConnection({ rejection: 'x' }, onRelease)(fakeReq('POST', SKILL_HUB_API.catalog))).toBe(403)
+    expect(released).toBe(3)
+  })
+
+  it('writeFence admitConnection: a throwing/sync release does not change the verdict', () => {
+    const connection = {
+      admitConnection: () => ({
+        peer: ownerPeer(),
+        release: () => { throw new Error('release failed') },
+      }),
+    } as unknown as HostConnectionHandle
+    expect(hostTrustFences(() => connection).write(fakeReq('POST', SKILL_HUB_API.catalog))).toBeUndefined()
+  })
+
+  it('createRoute: an unrecognised admit result is rejected with the 403 body', async () => {
+    const connection = { admit: () => ({ peer: {} }) } as unknown as HostConnectionHandle
+    const strictDeps: SkillHubRouteDeps = {
+      ...deps,
+      fence: hostTrustFence(() => undefined),
+      writeFence: hostTrustFences(() => connection).write,
+    }
+    const routes = makeRoutes(strictDeps)
+    const writeRoute = routes.find((route) => route.path === SKILL_HUB_API.toggle)
+    expect(writeRoute).toBeDefined()
+    const res = new FakeResponse()
+    await writeRoute!.handler(fakeReq('POST', SKILL_HUB_API.toggle, { name: 'demo-skill', enabled: false }), res as never)
+    expect(res.status).toBe(403)
+    expect((res.json() as ErrorResponse).error).toBe('host authentication unavailable; write rejected')
   })
 
   it('createRoute: a POST write with strict writeFence absent host auth returns 403 body', async () => {
