@@ -15,7 +15,7 @@ import type { SettingsForms, SettingsNamespace, SettingsPathOp } from '@deepseek
 // plugin imports it under this name.
 import z from '@deepseek-ai/schemastery'
 // Type-only, for the `ctx.connection` augmentation (the `/api` trust fence).
-import type {} from '@deepseek-ai/dsh-client-connection'
+import type { HostConnectionHandle } from '@deepseek-ai/dsh-client-connection'
 import type {} from '@deepseek-ai/dsh-host-webserver'
 import type {} from '@deepseek-ai/dsh-skill'
 import type {} from '@deepseek-ai/dsh-system-prompt'
@@ -589,23 +589,27 @@ export function apply(ctx: Context, config?: Config): void {
     return () => { evolutionWiring?.dispose(); evolutionWiring = undefined }
   })
 
-  const disposers = makeRoutes({
+          const disposers = makeRoutes({
             skills: ctx.skills,
             store,
-            // Read: the host's own /api fence with a loopback fallback so a
-            // reverse-proxied read-only page still opens.
-            // Write: STRICT — the host must authenticate (requestRejection,
-            // then admit/admitConnection). No address-based fallback at all:
-            // without a host auth hook the write is rejected with 403.
-            // Both read `connection` per request because plugins start in
-            // composition order and a one-shot read would latch "absent".
+            // Read /api trust fence：宿主 0.3.0 起 `ctx.get('connection')` 在插件
+            // 的请求上下文里会抛 `cannot get property "connection.authentication"
+            // without inject`（Connection 是 accessor，访问需 inject）。用 try/catch
+            // 包成安全的惰性读取，服务晚到时也不把 undefined 锁死。
+            //
+            // 只传 read fence：hostTrustFences 的 write 分支会调 connection.admit /
+            // requestRejection，在请求上下文里同样会触发上面的异常。真正的写身份
+            // 认证交给宿主 webserver 的 `auth: 'required'`（见 createRoute），
+            // 由 Connection 自己的 `webserver/authorize` 处理器在合法 fiber 里完成。
             ...(() => {
               const fences = hostTrustFences(
-                () => ctx.get('connection'),
+                () => {
+                  try { return ctx.get('connection') as HostConnectionHandle | undefined }
+                  catch { return undefined }
+                },
                 () => ctx.logger.warn('[dsh-skill-shelf] Connection service absent: read routes fall back to literal-loopback; reverse-proxy deployments will 403 until it mounts'),
-                (reason) => ctx.logger.warn('[dsh-skill-shelf] write auth unavailable: ' + reason),
               )
-              return { fence: fences.read, writeFence: fences.write }
+              return { fence: fences.read }
             })(),
             invalidate: () => {
               for (const control of providerControls) control.invalidate()

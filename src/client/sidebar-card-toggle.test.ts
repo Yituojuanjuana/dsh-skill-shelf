@@ -77,6 +77,25 @@ describe('settings card exposes the field', () => {
   })
 })
 
+describe('settings card exposes the evolution switch', () => {
+  it('controller projects evolution and the card renders a switch row', () => {
+    const scope = fakeScope({ evolution: false }) as never
+    const face = new SkillHubSettingsCardController(scope).inject()
+    expect(face.hooks.skillHubSettingsCard.getSnapshot().evolution).toBeDefined()
+    const card = readFileSync(join(HERE, 'SkillHubSettingsCard.tsx'), 'utf8')
+    expect(card).toContain("booleanField('evolution')")
+    expect(card).toContain("field: 'evolution'")
+    expect(card).toContain("label: 'settings.evolution'")
+    expect(card).toContain("hint: 'settings.evolutionHint'")
+  })
+
+  it('locale has both zh and en keys', () => {
+    const loc = readFileSync(join(HERE, 'locales', 'settings.ts'), 'utf8')
+    expect(loc).toContain("'settings.evolution': '启用技能进化'")
+    expect(loc).toContain("'settings.evolution': 'Enable skill evolution'")
+  })
+})
+
 describe('sidebar entry is truly unregistered when off', () => {
   it('uses scope.subscribe and dispose (not CSS hiding)', () => {
     expect(ENTRY).toContain('scope.subscribe(')

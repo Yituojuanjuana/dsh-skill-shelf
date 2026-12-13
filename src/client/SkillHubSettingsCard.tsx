@@ -31,6 +31,7 @@ export interface SkillHubSettingsState extends CardShell {
   showUseTime: FieldState
   showGroupSummary: FieldState
   showSidebarCard: FieldState
+  evolution: FieldState
 }
 
 /** The card's editable config fields (every projected key beyond the CardShell). */
@@ -64,7 +65,7 @@ export class SkillHubSettingsCardController {
 
   /** @param scope - the hub settings scope the card edits (FormScope-compatible). */
   constructor(scope: FormScope) {
-    this.form = new CardForm(scope, [booleanField('enabled'), booleanField('announceToAgent'), colorField('dotUserColor'), booleanField('showUseCount'), booleanField('showUseTime'), booleanField('showGroupSummary'), booleanField('showSidebarCard')])
+    this.form = new CardForm(scope, [booleanField('enabled'), booleanField('announceToAgent'), colorField('dotUserColor'), booleanField('showUseCount'), booleanField('showUseTime'), booleanField('showGroupSummary'), booleanField('showSidebarCard'), booleanField('evolution')])
     this.store = this.form.bind(() => this.projection())
   }
 
@@ -78,6 +79,7 @@ export class SkillHubSettingsCardController {
       showUseTime: this.form.field('showUseTime'),
       showGroupSummary: this.form.field('showGroupSummary'),
       showSidebarCard: this.form.field('showSidebarCard'),
+      evolution: this.form.field('evolution'),
     }
   }
 
@@ -102,6 +104,7 @@ const FIELD_ROWS: readonly FieldRow[] = [
   { kind: 'switch', field: 'showUseTime', label: 'settings.showUseTime', hint: 'settings.showUseTimeHint' },
   { kind: 'switch', field: 'showGroupSummary', label: 'settings.showGroupSummary', hint: 'settings.showGroupSummaryHint' },
   { kind: 'switch', field: 'showSidebarCard', label: 'settings.showSidebarCard', hint: 'settings.showSidebarCardHint' },
+  { kind: 'switch', field: 'evolution', label: 'settings.evolution', hint: 'settings.evolutionHint' },
 ]
 
 /**

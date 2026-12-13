@@ -2535,6 +2535,18 @@ describe('skill-hub routes', () => {
     expect(bad.status).toBe(400)
   })
 
+  it('patches the evolution switch on the config route', async () => {
+    // 进化页「运行一次分析」依赖这个开关；配置卡片与 config 路由都必须能写。
+    const res = new FakeResponse()
+    await routeFor(SKILL_HUB_API.config).handler(fakeReq('POST', SKILL_HUB_API.config, { evolution: true }), res as never)
+    expect(res.status).toBe(200)
+    const body = res.json() as import('./protocol.ts').ConfigResponse
+    expect(body.config.evolution).toBe(true)
+    const bad = new FakeResponse()
+    await routeFor(SKILL_HUB_API.config).handler(fakeReq('POST', SKILL_HUB_API.config, { evolution: 'yes' }), bad as never)
+    expect(bad.status).toBe(400)
+  })
+
   it('rejects path traversal and untracked names in source delete', async () => {
     // A tracked skill plus an untracked name and a `..`-bearing name.
     await mkdir(join(home, 'skills', 'tracked-skill'), { recursive: true })

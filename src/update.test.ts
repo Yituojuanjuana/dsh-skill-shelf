@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import {
   applyUpdate,
@@ -301,17 +301,21 @@ describe('applyUpdate', () => {
 })
 
 describe('dshCommand', () => {
+  /** The implementation resolves the entry to an absolute path; mirror it per platform. */
+  const absolute = (entry: string): string =>
+    process.platform === 'win32' ? resolve(entry) : entry
+
   it('reuses the current process entry when it is a dsh CLI carrier', () => {
     const cmd = dshCommand(['/usr/local/bin/node', '/opt/dsh/lib/bin.js', 'web'], '/usr/local/bin/node', ['--import', 'tsx'])
     expect(cmd.file).toBe('/usr/local/bin/node')
-    expect(cmd.args).toEqual(['--import', 'tsx', '/opt/dsh/lib/bin.js'])
+    expect(cmd.args).toEqual(['--import', 'tsx', absolute('/opt/dsh/lib/bin.js')])
     // 源码运行要靠入口旁边的 cwd 解析 execArgv 里的 tsx/esm。
-    expect(cmd.cwd).toBe('/opt/dsh/lib')
+    expect(cmd.cwd).toBe(dirname(absolute('/opt/dsh/lib/bin.js')))
   })
 
   it('accepts the dsh shim itself as an entry', () => {
     const cmd = dshCommand(['node', '/Users/x/.local/node/bin/dsh'], 'node', [])
-    expect(cmd.args).toEqual(['/Users/x/.local/node/bin/dsh'])
+    expect(cmd.args).toEqual([absolute('/Users/x/.local/node/bin/dsh')])
   })
 
   it('falls back to PATH when the entry is not a dsh CLI carrier', () => {
@@ -324,7 +328,7 @@ describe('dshCommand', () => {
     const entry = '/Applications/DeepSeek Harness.app/Contents/Resources/app.asar/node_modules/@deepseek-ai/dsh/lib/bin.js'
     const cmd = dshCommand(['node', entry], 'node', [])
     expect(cmd.cwd).toBeUndefined()
-    expect(cmd.args).toEqual([entry])
+    expect(cmd.args).toEqual([absolute(entry)])
   })
 
   it('launches the Desktop host CLI instead of PATH for the reserved profile', () => {
@@ -334,7 +338,7 @@ describe('dshCommand', () => {
     const exec = '/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness'
     const cmd = dshCommand([exec, entry, 'plugin'], exec, ['--expose-internals'])
     expect(cmd.file).toBe('/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness')
-    expect(cmd.args).toEqual(['--expose-internals', entry])
+    expect(cmd.args).toEqual(['--expose-internals', absolute(entry)])
     // 没有它，同一个二进制会去起 GUI，`plugin` 子命令根本不执行。
     expect(cmd.env).toEqual({ ELECTRON_RUN_AS_NODE: '1' })
     expect(cmd.cwd).toBeUndefined()

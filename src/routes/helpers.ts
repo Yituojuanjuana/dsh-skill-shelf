@@ -18,7 +18,6 @@ export {
   PayloadTooLargeError,
   STORE_ERROR_STATUS,
   isLoopbackRequest,
-  loopbackOnlyFence,
   pathExists,
   queryParam,
   readBinaryBody,
@@ -106,6 +105,14 @@ export interface RouteSpec {
 }
 
 /**
+ * 宿主 0.3.0 起 `WebRoute` 支持 `auth`；插件依赖的本地类型还是旧版，这里补齐，
+ * 让 `createRoute` 能把认证策略交给宿主 webserver（见 {@link createRoute}）。
+ */
+export interface AuthedWebRoute extends WebRoute {
+  auth?: string
+}
+
+/**
  * 写操作串行队列：标记为 `serialize` 的路由共用一条 Promise 链，避免多标签页
  * 或网络重试的两次写在 sidecar 上「读 → 改 → 写」交错。前一个失败不阻断后一个。
  * 出网较久的 POST（check / scan / import）不标 serialize，否则一个慢请求会把
@@ -134,71 +141,81 @@ function enqueueMutation<T>(task: () => Promise<T>): Promise<T> {
  * the same authorities dsh already trusts; without that service the historical
  * literal-loopback check stands in.
  */
-export function createRoute(deps: SkillHubRouteDeps, spec: RouteSpec): WebRoute {
+export function createRoute(deps: SkillHubRouteDeps, spec: RouteSpec): AuthedWebRoute {
   const readFence = deps.fence ?? loopbackOnlyFence
-  // 写操作走独立围栏：生产接线必须提供 `writeFence`，这样安装/导入/删除
-  // 只能由宿主认证放行；缺钩子时它返回 403 并写明原因。
+  // 写操作走独立围栏；生产接线不传它（宿主 webserver 的 auth 负责身份认证），
+  // 缺省退回 readFence，保证单元测试里的显式替身仍然按原语义生效。
   const writeFence = deps.writeFence ?? readFence
   return {
     kind: spec.kind ?? 'exact',
     path: spec.path,
+    // 认证交给宿主 webserver：POST 声明 `required`，由 Connection 的
+    // `webserver/authorize` 处理器在请求上下文里做（它在同一个 fiber 中访问
+    // connection.authentication，是合法路径）；GET 声明 `anonymous`，让反向代理
+    // 的只读页面仍能打开。
+    //
+    // 插件自己不再调用 `connection.admit` / `requestRejection`：0.3.0 起这些方法
+    // 在插件的请求上下文里访问 `connection.authentication` 会抛
+    // `cannot get property "connection.authentication" without inject`，异常冒到
+    // webserver 的兜底，前端只看到 `400` + 空响应体（报成 invalid JSON）。
+    auth: spec.methods.includes('POST') ? 'required' : 'anonymous',
     handler: async (req, res) => {
-      // POST = 写；GET = 读。用方法而不是逐个路由标注，保证新写路由不会漏围栏。
-      const isWrite = req.method === 'POST'
-      const rejection = (isWrite ? writeFence : readFence)(req)
-      if (rejection !== undefined) {
-        const message = isWrite && rejection === 403 && deps.writeFence !== undefined
-          ? 'host authentication unavailable; write rejected'
-          : rejection === 401 ? 'unauthorized: browser session required' : 'forbidden: untrusted authority'
-        writeError(res, rejection, message)
-        return
-      }
-      if (!spec.methods.includes(req.method as 'GET' | 'POST')) {
-        writeError(res, 405, 'method not allowed: ' + (req.method ?? ''))
-        return
-      }
-      // 写接口要求本插件页面才会带的标记头：跨站来源可以伪造 Host/Origin 之外的
-      // 很多东西，但伪造不出一个能通过 CORS 的自定义头。放在方法检查之后，
-      // 这样 OPTIONS/PUT 仍然先得到语义正确的 405 而不是「缺头」。
-      if (spec.skipCsrf !== true && req.method === 'POST' && req.headers[SKILL_HUB_WRITE_HEADER] !== SKILL_HUB_WRITE_VALUE) {
-        writeError(res, 403, 'forbidden: missing ' + SKILL_HUB_WRITE_HEADER + ' header (write requests must come from the hub panel)')
-        return
-      }
-      if (spec.skipGate !== true && disabledGate(deps, res)) return
-      const url = new URL(req.url ?? '/', 'http://localhost')
-      let body: Record<string, unknown> = {}
-      let raw: Buffer | undefined
-      if (spec.jsonBody === true && req.method === 'POST') {
-        try {
-          const parsed = await readJsonBody(req)
-          if (parsed === undefined) { writeError(res, 400, 'invalid JSON body'); return }
-          body = parsed
-        } catch (error) {
-          if (error instanceof PayloadTooLargeError) {
-            writeError(res, 413, 'request body too large: this route accepts at most ' + Math.floor(MAX_JSON_BODY_BYTES / 1024) + ' KiB of JSON')
-            return
-          }
-          throw error
-        }
-      }
-      if (spec.binaryBody === true && req.method === 'POST') {
-        try {
-          raw = await readBinaryBody(req)
-        } catch (error) {
-          if (error instanceof PayloadTooLargeError) {
-            writeError(res, 413, 'request body too large: this route accepts at most ' + Math.floor(MAX_BINARY_BODY_BYTES / (1024 * 1024)) + ' MiB')
-            return
-          }
-          throw error
-        }
-        if (raw.length === 0) { writeError(res, 400, 'empty request body: send the .zip bytes with content-type: application/zip'); return }
-      }
-      const run = (): Promise<void> => spec.handler({ req, res, url, body, raw })
       try {
+        // POST = 写；GET = 读。用方法而不是逐个路由标注，保证新写路由不会漏围栏。
+        const isWrite = req.method === 'POST'
+        const rejection = (isWrite ? writeFence : readFence)(req)
+        if (rejection !== undefined) {
+          const message = isWrite && rejection === 403 && deps.writeFence !== undefined
+            ? 'host authentication unavailable; write rejected'
+            : rejection === 401 ? 'unauthorized: browser session required' : 'forbidden: untrusted authority'
+          writeError(res, rejection, message)
+          return
+        }
+        if (!spec.methods.includes(req.method as 'GET' | 'POST')) {
+          writeError(res, 405, 'method not allowed: ' + (req.method ?? ''))
+          return
+        }
+        // 写接口要求本插件页面才会带的标记头：跨站来源可以伪造 Host/Origin 之外的
+        // 很多东西，但伪造不出一个能通过 CORS 的自定义头。放在方法检查之后，
+        // 这样 OPTIONS/PUT 仍然先得到语义正确的 405 而不是「缺头」。
+        if (spec.skipCsrf !== true && req.method === 'POST' && req.headers[SKILL_HUB_WRITE_HEADER] !== SKILL_HUB_WRITE_VALUE) {
+          writeError(res, 403, 'forbidden: missing ' + SKILL_HUB_WRITE_HEADER + ' header (write requests must come from the hub panel)')
+          return
+        }
+        if (spec.skipGate !== true && disabledGate(deps, res)) return
+        const url = new URL(req.url ?? '/', 'http://localhost')
+        let body: Record<string, unknown> = {}
+        let raw: Buffer | undefined
+        if (spec.jsonBody === true && req.method === 'POST') {
+          try {
+            const parsed = await readJsonBody(req)
+            if (parsed === undefined) { writeError(res, 400, 'invalid JSON body'); return }
+            body = parsed
+          } catch (error) {
+            if (error instanceof PayloadTooLargeError) {
+              writeError(res, 413, 'request body too large: this route accepts at most ' + Math.floor(MAX_JSON_BODY_BYTES / 1024) + ' KiB of JSON')
+              return
+            }
+            throw error
+          }
+        }
+        if (spec.binaryBody === true && req.method === 'POST') {
+          try {
+            raw = await readBinaryBody(req)
+          } catch (error) {
+            if (error instanceof PayloadTooLargeError) {
+              writeError(res, 413, 'request body too large: this route accepts at most ' + Math.floor(MAX_BINARY_BODY_BYTES / (1024 * 1024)) + ' MiB')
+              return
+            }
+            throw error
+          }
+          if (raw.length === 0) { writeError(res, 400, 'empty request body: send the .zip bytes with content-type: application/zip'); return }
+        }
+        const run = (): Promise<void> => spec.handler({ req, res, url, body, raw })
         if (spec.serialize === true) await enqueueMutation(run)
         else await run()
       } catch (error) {
-        writeRouteError(res, error)
+        if (!res.headersSent) writeRouteError(res, error)
       }
     },
   }
