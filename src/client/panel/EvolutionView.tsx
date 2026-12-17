@@ -10,11 +10,16 @@ import type { EvolutionProposal, EvolutionResponse } from '../../protocol.ts'
 import type { SkillHubApi } from '../api.ts'
 import { errorMessage, tt } from '../helpers.ts'
 import { locationLabel } from './source-label.ts'
-import { TuningCard } from './TuningCard.tsx'
-import { TUNING_DEFAULTS } from '../../evolution/tuning.ts'
 import css from './panel.module.css'
 
-export type EvolutionApi = Pick<SkillHubApi, 'fetchEvolution' | 'runEvolution' | 'decideEvolution' | 'clearEvolution' | 'reparseEvolution' | 'updateEvolutionTuning' | 'deleteSkill'>
+export type EvolutionApi = Pick<SkillHubApi, 'fetchEvolution' | 'runEvolution' | 'decideEvolution' | 'deleteSkill'>
+
+/** 进入进化页时，距上次运行超过该间隔才自动重跑一次。 */
+const AUTO_RUN_INTERVAL_MS = 6 * 60 * 60 * 1000
+/** 上次分析失败后，在此时段内不自动重试，避免反复失败。 */
+const AUTO_RUN_FAILURE_BACKOFF_MS = 60 * 60 * 1000
+/** 本次标签页最近一次自动分析的发起时间（失败退避用）。 */
+const AUTO_RUN_ATTEMPT_KEY = 'dsh-skill-shelf.evolution.autoRunAt'
 
 /** 相对时间。 */
 function relative(ms: number, now = Date.now()): string {
@@ -150,6 +155,11 @@ export function ProposalCard(props: {
   const [deferReason, setDeferReason] = useState('')
   const pending = proposal.status === 'pending'
   const isNew = proposal.kind === 'new-skill'
+  const nicheProject = (path: string | undefined): string => {
+    if (path === undefined || path === '') return tt('evolution.nicheProject')
+    const parts = path.replace(/[\\/]+$/, '').split(/[\\/]/)
+    return parts[parts.length - 1] ?? tt('evolution.nicheProject')
+  }
   // 回收建议：操作区换成「移入回收站」，且不展示草稿区。
   const isReclaim = proposal.kind === 'reclaim'
   // 驳回弹窗按提案类型取配置 —— 回收建议的驳回语义是「保留该技能」。
@@ -160,8 +170,7 @@ export function ProposalCard(props: {
       <div className={css.evolutionCardHead}>
         <span className={isReclaim ? css.evolutionBadgeReclaim : css.evolutionBadge}>{isReclaim ? tt('evolution.kindReclaim') : isNew ? tt('evolution.kindNew') : tt('evolution.kindOptimize')}</span>
         {/* 来源标签：区分「轨迹优化」「主动扫描优化」「重新解析」。 */}
-        {proposal.source === 'scan' ? <span className={css.evolutionChipScan}>{tt('evolution.sourceScan')}</span> : null}
-        {proposal.source === 'analysis' && !isNew ? <span className={css.evolutionChip}>{tt('evolution.sourceTrajectory')}</span> : null}
+        {!isNew ? <span className={css.evolutionChip}>{tt('evolution.sourceModel')}</span> : null}
         {proposal.source === 'reparse' ? <span className={css.evolutionChip}>{tt('evolution.reparseBadge')}</span> : null}
         {/* 归属目录标签：与通用页「按目录」视图同一套分类。
             新建类技能还没落地，显示「待落地」；细分专项额外标注归属项目。 */}
@@ -172,7 +181,7 @@ export function ProposalCard(props: {
             : locationLabel(proposal.skillSource ?? '') || tt('evolution.locationUnknown')}
         </span>
         {proposal.recommendation === 'niche' ? (
-          <span className={css.evolutionChip}>{tt('evolution.nicheProject')}</span>
+          <span className={css.evolutionChip}>{nicheProject(proposal.targetWorkspace)}</span>
         ) : null}
         {/* 标题用精简中文展示名；技能 ID 以小号等宽字跟在后面，便于核对目录名。 */}
         <span className={css.evolutionName}>{proposal.displayName ?? proposal.skillName}</span>
@@ -419,31 +428,6 @@ export function EvolutionView(props: {
     wasRunning.current = running
   }, [running, state])
 
-  /** 重新解析进行中（它很快，但仍要防连点）。 */
-  const [reparsing, setReparsing] = useState(false)
-  /** 是否有可用的历史 markdown（决定按钮是否可点）。 */
-  const hasMarkdown = (state?.markdown ?? '').trim() !== ''
-
-  /**
-   * 离线重新解析：用已存的模型输出重跑解析管线。
-   *
-   * 不调用模型、不读会话 —— 几秒内完成。失败时保留上一版提案。
-   */
-  const reparse = async (): Promise<void> => {
-    setReparsing(true)
-    setError(undefined)
-    setNotice(undefined)
-    try {
-      const result = await api.reparseEvolution()
-      if (!result.ok) setError(result.error ?? tt('evolution.reparseFailed'))
-      else setNotice(tt('evolution.reparsed', { count: result.proposals, ms: result.elapsedMs }))
-      await reload()
-    } catch (failure) {
-      setError(errorMessage(failure))
-    } finally {
-      setReparsing(false)
-    }
-  }
   const run = async (): Promise<void> => {
     setError(undefined)
     setNotice(undefined)
@@ -459,6 +443,30 @@ export function EvolutionView(props: {
       setError(errorMessage(failure))
     }
   }
+
+  /**
+   * 自动分析。
+   *
+   * 页面不再放「运行一次分析 / 重新解析 / 清空提案」按钮：进入本页时，
+   * 若从未运行、或距上次运行超过 {@link AUTO_RUN_INTERVAL_MS}，就自动发起
+   * 一次分析；已有较新结果时直接呈现，不做无谓的模型调用。
+   * autoStarted 保证一次挂载只触发一次（轮询会不断刷新 state 引用）。
+   */
+  const autoStarted = useRef(false)
+  useEffect(() => {
+    if (state === undefined || running || autoStarted.current) return
+    const ranAt = state.ranAt ?? 0
+    const fresh = ranAt > 0 && Date.now() - ranAt < AUTO_RUN_INTERVAL_MS
+    if (fresh) return
+    // 上次失败后一小时内不自动重试：失败时服务端可能不会推进 ranAt，
+    // 只靠 ranAt 判断会变成「每次切回本页都重跑一次失败的分析」。
+    let lastAttempt = 0
+    try { lastAttempt = Number(window.sessionStorage.getItem(AUTO_RUN_ATTEMPT_KEY) ?? 0) } catch { lastAttempt = 0 }
+    if (state.lastError !== undefined && lastAttempt > 0 && Date.now() - lastAttempt < AUTO_RUN_FAILURE_BACKOFF_MS) return
+    autoStarted.current = true
+    try { window.sessionStorage.setItem(AUTO_RUN_ATTEMPT_KEY, String(Date.now())) } catch { /* 隐私模式忽略 */ }
+    void run()
+  }, [state, running])
 
   /**
    * 已耗时（秒）。
@@ -479,39 +487,6 @@ export function EvolutionView(props: {
   }, [state?.elapsedMs])
   const elapsedSeconds = Math.max(0, Math.round((anchor.ms + (running ? now - anchor.at : 0)) / 1000))
 
-  /** 锁定 / 解锁一个参数（只影响校准是否跳过它）。 */
-  const toggleTuningLock = async (key: string, locked: boolean): Promise<void> => {
-    setError(undefined)
-    try {
-      await api.updateEvolutionTuning(locked ? { lock: key } : { unlock: key })
-      await reload()
-    } catch (failure) {
-      setError(errorMessage(failure))
-    }
-  }
-
-  /** 概率开关：只影响提案是否出现在列表，绝不自动落地任何提案。 */
-  const toggleProbability = async (enabled: boolean): Promise<void> => {
-    setError(undefined)
-    try {
-      await api.updateEvolutionTuning({ probabilityEnabled: enabled })
-      await reload()
-    } catch (failure) {
-      setError(errorMessage(failure))
-    }
-  }
-
-  /** 恢复默认参数并解除全部锁定。 */
-  const resetTuning = async (): Promise<void> => {
-    setError(undefined)
-    try {
-      await api.updateEvolutionTuning({ reset: true })
-      setNotice(tt('evolution.tuningReset'))
-      await reload()
-    } catch (failure) {
-      setError(errorMessage(failure))
-    }
-  }
   const decide = async (id: string, status: 'accepted' | 'rejected' | 'deferred', reason?: string): Promise<void> => {
     setBusyId(id)
     setNotice(undefined)
@@ -557,33 +532,12 @@ export function EvolutionView(props: {
       setBusyId(undefined)
     }
   }
-  const clear = async (): Promise<void> => {
-    setNotice(undefined)
-    try {
-      await api.clearEvolution()
-      await reload()
-    } catch (failure) {
-      setError(errorMessage(failure))
-    }
-  }
-
   const proposals = state?.proposals ?? []
   const pending = proposals.filter((item) => item.status === 'pending')
   const handled = proposals.filter((item) => item.status !== 'pending')
 
   return (
     <div className={css.evolutionWrap}>
-      {state?.tuning !== undefined ? (
-        <TuningCard
-          tuning={state.tuning}
-          defaults={TUNING_DEFAULTS as unknown as Record<string, number>}
-          busy={busyId !== undefined}
-          onToggleLock={(key, locked) => { void toggleTuningLock(key, locked) }}
-          onToggleProbability={(enabled) => { void toggleProbability(enabled) }}
-          onReset={() => { void resetTuning() }}
-        />
-      ) : null}
-
       <header className={css.evolutionListBar}>
         <span className={css.evolutionTitle}>{tt('evolution.title')}</span>
         <span className={css.evolutionHint}>
@@ -595,21 +549,6 @@ export function EvolutionView(props: {
               })
             : tt('evolution.lastRun', { time: relative(0) })}
         </span>
-        <div className={css.buttons}>
-          {/* 跑着时按钮禁用并显示已耗时 —— 点了有反应，不是「点了没反应」。 */}
-          <button type='button' className={css.button + ' ' + css.primary} disabled={running} onClick={() => { void run() }}>
-            {running ? tt('evolution.runningElapsed', { seconds: elapsedSeconds }) : tt('evolution.runNow')}
-          </button>
-          {/* 重新解析：复用已存的模型输出，不调用大模型。无历史记录时置灰。 */}
-          <button
-            type='button'
-            className={css.button}
-            disabled={running || reparsing || !hasMarkdown}
-            title={hasMarkdown ? tt('evolution.reparseHint') : tt('evolution.reparseNoHistory')}
-            onClick={() => { void reparse() }}
-          >{reparsing ? tt('evolution.reparsing') : tt('evolution.reparse')}</button>
-          {proposals.length > 0 ? <button type='button' className={css.button} onClick={() => { void clear() }}>{tt('evolution.clear')}</button> : null}
-        </div>
       </header>
 
       <p className={css.evolutionHint}>{tt('evolution.hint')}</p>
@@ -628,7 +567,7 @@ export function EvolutionView(props: {
 
       {state === undefined ? <div className={css.evolutionMuted}>{tt('panel.loading')}</div> : null}
 
-      {state !== undefined && proposals.length === 0 ? (
+      {state !== undefined && !running && proposals.length === 0 ? (
         <div className={css.evolutionEmpty}>
           <div className={css.evolutionEmptyGlyph}>✧</div>
           <strong>{tt('evolution.emptyTitle')}</strong>

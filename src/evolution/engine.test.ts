@@ -160,12 +160,13 @@ describe('niche (细分专项) recommendations', () => {
   it('documents the >=2 threshold and dependency rule in the prompt', () => {
     expect(EVOLUTION_SYSTEM_PROMPT).toContain('细分专项')
     expect(EVOLUTION_SYSTEM_PROMPT).toContain('≥2 次')
-    expect(EVOLUTION_SYSTEM_PROMPT).toContain('该技能是游泳馆业务专属')
+    expect(EVOLUTION_SYSTEM_PROMPT).toContain('该技能是哪个业务专属')
     // 放宽条款：已有技能覆盖不再构成跳过理由。
     expect(EVOLUTION_SYSTEM_PROMPT).toContain('即使现有通用技能可以覆盖')
     expect(EVOLUTION_SYSTEM_PROMPT).toContain('不得以「已有技能覆盖」为由跳过')
     expect(EVOLUTION_SYSTEM_PROMPT).toContain('优先级固定为「中」')
-    expect(EVOLUTION_SYSTEM_PROMPT).toContain('sports-coach')
+    // 推荐由模型分析产出，提示词里不再硬编码具体项目名。
+    expect(EVOLUTION_SYSTEM_PROMPT).not.toContain('sports-coach')
   })
 })
 describe('subtask decomposition requirement', () => {
@@ -175,11 +176,11 @@ describe('subtask decomposition requirement', () => {
     expect(EVOLUTION_SYSTEM_PROMPT).toContain('第三步：执行细分专项判定')
     // 明确「优化后台管理页面」不算子任务，防止模型停在粗粒度。
     expect(EVOLUTION_SYSTEM_PROMPT).toContain('不是子任务')
-    expect(EVOLUTION_SYSTEM_PROMPT).toContain('游泳馆排课表的课时字段调整')
+    expect(EVOLUTION_SYSTEM_PROMPT).toContain('预约列表的状态筛选')
   })
 
-  it('names the sports-coach swim business flows explicitly', () => {
-    for (const flow of ['排课', '教练分配', '学员档案', '会员卡', '预约抢单', '支付退款', '体验课成交率']) {
+  it('names business subflow examples generically instead of one hardcoded project', () => {
+    for (const flow of ['排课', '教练分配', '学员档案', '会员卡', '预约抢单', '支付退款', '成交率统计']) {
       expect(EVOLUTION_SYSTEM_PROMPT).toContain(flow)
     }
   })

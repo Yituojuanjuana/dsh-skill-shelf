@@ -8,7 +8,6 @@
  */
 import type { EvolutionProposal, EvolutionProposalKind, EvolutionRunResult, EvolutionRunStatus } from '../protocol/evolution.ts'
 import { runPipeline } from './pipeline.ts'
-import { MAX_SCAN_PROPOSALS, filterByProbability, scanAll, toOptimizeProposal, toReclaimProposal, type ScannableSkill } from './scan.ts'
 import { normalizeName, SKILL_ID_PATTERN, toDisplayName, toDescription } from './naming.ts'
 import type { ReviewMessage } from './review.ts'
 
@@ -49,10 +48,10 @@ export interface EvolutionEngineDeps {
    */
   readSkillSource?: (name: string) => Promise<string | undefined>
   /**
-   * 当前生效的自适应参数（缺省即默认值）。
+   * 当前生效的自适应参数（预留）。
    *
-   * 引擎只读它来决定过滤门槛与扫描上限，绝不写回 —— 写回只发生在
-   * wiring.recalibrate()。
+   * 进化页改为「模型分析推荐」后，推荐不再由概率/门槛参数生成；该字段
+   * 仅为兼容既有接线保留，引擎不读它。
    */
   readTuning?: () => Promise<{
     minValueScore?: number
@@ -108,11 +107,15 @@ export const MIN_USER_MESSAGES = 3
 /**
  * 业务工作区的识别特征。
  *
- * 命中这些片段的会话在**同等消息量**下优先入选：它们承载的是具体业务规则
- * （游泳馆排课、会员卡、教练分配），比通用开发会话更适合挖掘细分专项技能。
- * 通用开发会话（default-workspace）不在这里，所以不会被特殊对待。
+ * 仅用于两处：① 同等消息量下让已知业务会话优先入选；② 旧提案的落地目录兜底。
+ * 推荐内容本身由模型分析产出，不依赖这里的名单。
  */
 export const BUSINESS_WORKSPACE_HINTS: readonly string[] = ['sports-coach']
+
+/**
+ * 通用容器目录特征：这些工作区不承载具体业务规则，细分专项不该落到这里。
+ */
+const GENERIC_WORKSPACE_HINTS: readonly string[] = ['default-workspace', '\\tmp\\', '/tmp/', '\\temp\\', '/temp/']
 
 /** 单条消息截断长度。 */
 const MESSAGE_CLIP = 1200
@@ -126,12 +129,13 @@ const MESSAGE_CLIP = 1200
  */
 export const EVOLUTION_SYSTEM_PROMPT = [
   '你是技能进化元代理，拥有两大核心职责：技能反思优化已有技能、挖掘推荐适合新建的独立技能。',
+  '推荐结论完全由你对历史轨迹与现有技能的分析判断产出：不依赖调用次数统计、关键词黑名单或概率抽样。调用次数只作为你判断「是否值得封装」的参考信息。',
   '',
   '# 工作步骤（必须按顺序执行，不要跳步）',
   '',
   '## 第一步：逐会话拆解最小业务子任务',
   '对每个会话，把它拆到**最小业务子任务**级别，不要停在「开发」「改页面」这种大类。',
-  '例如「优化后台管理页面」不是子任务；「游泳馆排课表的课时字段调整」才是。',
+  '例如「优化后台管理页面」不是子任务；「把预约列表的状态筛选从三态改成五态并同步导出」才是。',
   '输出格式（每个会话一段）：',
   '### 会话：<会话标题或前 12 位 id>｜工作区：<cwd>｜用户消息：<n> 条',
   '- 子任务：<名称>｜出现次数：<n>｜证据：<引用用户原话片段>',
@@ -141,10 +145,11 @@ export const EVOLUTION_SYSTEM_PROMPT = [
   '把语义相同的子任务合并计数（同一个业务流程在不同会话里出现要累加）。',
   '',
   '## 第三步：执行细分专项判定',
-  '**优先识别 sports-coach（运动陪练平台）的游泳馆专属业务子流程**：',
-  '排课/课程表、教练分配、学员档案、会员卡、预约抢单、支付退款、通知推送、',
-  '统计报表、场馆/场地管理、体验课成交率等。',
-  '这类子任务只要出现 **≥2 次** → 必须标记【细分专项】，优先级「中」；流程是否完全固定不作为跳过理由，不固定就在「潜在风险」列写明。',
+  '**识别同一具体业务项目/平台的专属业务子流程**：先看会话工作区、业务名词和',
+  '反复交代的业务规则，判断它属于哪个具体业务（例如排课/课程表、教练分配、',
+  '学员档案、会员卡、预约抢单、支付退款、通知推送、统计报表、场馆/场地管理、',
+  '成交率统计等）。',
+  '这类子任务只要在**同一个业务工作区**出现 **≥2 次** → 标记【细分专项】，优先级「中」；流程是否完全固定不作为跳过理由，不固定就在「潜在风险」列写明。',
   '其它场景再按「≥3 次」的通用规则判定是否【新建】。',
   '',
   '# 基础判定规则',
@@ -160,10 +165,10 @@ export const EVOLUTION_SYSTEM_PROMPT = [
   '- 业务变化极不稳定，没有固定流程，无法写触发规则',
   '',
   '## ✅ 允许挖掘【细分专项】技能（重要例外）',
-  '**即使现有通用技能可以覆盖**，只要属于 sports-coach 运动陪练平台（游泳馆业务）的专属子任务且出现 **≥2 次**，就必须输出【细分专项】提案，不得以「已有技能覆盖」为由跳过。',
-  '其它具体业务平台/项目的专属流程同样按 ≥2 次判定；通用开发任务仍走 ≥3 次的通用规则。',
+  '**即使现有通用技能可以覆盖**，只要属于同一个具体业务项目/平台的专属子任务且出现 **≥2 次**，就必须输出【细分专项】提案，不得以「已有技能覆盖」为由跳过。',
+  '通用开发任务仍走 ≥3 次的通用规则；不要把纯技术栈、纯页面样式这类可复用能力误判成业务专项。',
   '这类提案在「建议」列标记【细分专项】，优先级固定为「中」。',
-  '草稿里必须写明：**该技能是游泳馆业务专属**，依赖已有的通用基础技能（并指出依赖哪个通用技能），用来减少每次重复交代业务规范。',
+  '草稿里必须写明：**该技能是哪个业务专属**，依赖已有的通用基础技能（并指出依赖哪个通用技能），用来减少每次重复交代业务规范。',
   '',
   '## 反思判定规则（针对已有技能）',
   '找出：触发条件不准、缺少异常分支、提示模糊、校验缺失、步骤冗余的已有技能',
@@ -175,7 +180,7 @@ export const EVOLUTION_SYSTEM_PROMPT = [
   '序号｜优先级｜技能名称｜适用场景｜出现次数｜收益｜潜在风险｜建议（新建 / 细分专项 / 继续观察）',
   '> 标记【新建】或【细分专项】的，附带【候选技能草稿】（名称、描述、触发条件、执行步骤、测试用例）',
   '> 标记【继续观察】的只记录，不生成草稿',
-  '> 【细分专项】的草稿里必须写明「该技能是游泳馆业务专属，依赖已有通用基础技能」，写明它减少哪些重复交代的业务规范，并指出依赖哪个通用技能',
+  '> 【细分专项】的草稿里必须写明「该技能属于哪个业务、依赖已有通用基础技能」，写明它减少哪些重复交代的业务规范，并指出依赖哪个通用技能',
   '',
   '## 二、已有技能优化提案',
   '变更类型：修改 / 合并 / 下线归档',
@@ -792,21 +797,12 @@ export class EvolutionEngine {
     // 走**单一解析管线**：完整分析与离线重新解析共用同一入口，
     // 保证两条路径的字段校验、命名规范化、草稿强制、统计评估、
     // 驳回去重、内容去重完全一致。
-    const tuning = await this.deps.readTuning?.().catch(() => undefined)
-    const pipeline = runPipeline(markdown, sources, this.now(), [], tuning)
-
-    // ---- 全量技能主动扫描 ----
     //
-    // 与轨迹分析互补：轨迹看「用户用出什么问题」，扫描看「技能本身写得怎样」。
-    // 扫描产出的优化提案同样走价值评分与去重，最后与轨迹结果合并排序。
-    const scanned = await this.scanAllSkills(sources.trash ?? [], sources.usage ?? [], tuning)
-    let proposals = pipeline.proposals
-    if (scanned.length > 0) {
-      const scannedPipeline = runPipeline('', { ...sources }, this.now(), scanned, tuning)
-      proposals = mergeProposals(proposals, scannedPipeline.proposals)
-      this.deps.log?.('[dsh-skill-shelf] evolution scan produced ' + String(scannedPipeline.proposals.length) + ' optimize proposal(s) from '
-        + String(scanned.length) + ' candidate skill(s)')
-    }
+    // 进化页改为「模型分析推荐」后：推荐只来自模型对历史轨迹与现有技能的
+    // 分析判断，不再跑离线规则扫描。质量门槛与关键词黑名单会误杀模型的
+    // 有效判断，所以这里关闭它们；价值分仍计算并用于排序。
+    const pipeline = runPipeline(markdown, sources, this.now(), [], { minValueScore: 0, blacklist: false })
+    const proposals = pipeline.proposals
 
     // 回填归属目录：优化/回收提案指向已存在的技能，能查到真实来源。
     // 新建/细分专项的技能还没落地，留空由前端显示「待落地」。
@@ -823,7 +819,7 @@ export class EvolutionEngine {
     // 不做这一步的话，所有提案都落到 `~/.dsh/skills`，而工作区页只扫
     // `<workspace>/.dsh/skills` —— 技能确实写成功了，但在工作区列表里
     // 永远看不到，用户会以为「落地没生效」。
-    const businessWorkspace = this.businessWorkspace()
+    const businessWorkspace = this.businessWorkspace(picked)
     for (const proposal of proposals) {
       if (proposal.kind !== 'new-skill') continue
       if (proposal.recommendation === 'niche' && businessWorkspace !== undefined) {
@@ -845,124 +841,31 @@ export class EvolutionEngine {
   }
 
   /**
-   * 从本次采样到的会话里找出「业务工作区」路径。
+   * 从本次采样的会话里找出「业务工作区」路径。
    *
-   * 判定用 BUSINESS_WORKSPACE_HINTS（sports-coach 等）。命中多个时取出现
-   * 次数最多的那个 —— 细分专项应该落到它真正所属的项目里。
+   * 不再依赖固定项目名：同一工作区在本次采样里出现 ≥2 次，且不是
+   * default-workspace / 临时目录这类通用容器，就视为承载具体业务规则的项目。
+   * 命中多个时取出现次数最多的那个 —— 细分专项应该落到它真正所属的项目里。
+   * @param picked - 本次实际分析的会话。
    * @returns 工作区路径；没有业务会话时返回 undefined。
    */
-  private businessWorkspace(): string | undefined {
+  private businessWorkspace(picked: ReadonlyArray<{ id: string }>): string | undefined {
     const counts = new Map<string, number>()
-    for (const cwd of this.cwdOf.values()) {
+    for (const session of picked) {
+      const cwd = this.cwdOf.get(session.id)
+      if (cwd === undefined || cwd === '') continue
       const lower = cwd.toLowerCase()
-      if (!BUSINESS_WORKSPACE_HINTS.some((hint) => lower.includes(hint.toLowerCase()))) continue
+      if (GENERIC_WORKSPACE_HINTS.some((hint) => lower.includes(hint))) continue
       counts.set(cwd, (counts.get(cwd) ?? 0) + 1)
     }
     let best: string | undefined
     let bestCount = 0
     for (const [cwd, count] of counts) {
-      if (count > bestCount) { best = cwd; bestCount = count }
+      if (count >= 2 && count > bestCount) { best = cwd; bestCount = count }
     }
     return best
   }
 
-  /**
-   * 扫描全部已安装技能，产出主动扫描优化提案。
-   * @param trash - 回收站记录（跳过已下线的）。
-   * @returns 扫描出的候选（已按维度数降序，上限 MAX_SCAN_PROPOSALS）。
-   */
-  private async scanAllSkills(
-    trash: ReadonlyArray<{ name: string }>,
-    usage: ReadonlyArray<{ name: string; total: number; week: number }>,
-    tuning?: Awaited<ReturnType<NonNullable<EvolutionEngineDeps['readTuning']>>>,
-  ): Promise<EvolutionProposal[]> {
-    const listed = await this.deps.listSkills().catch(() => [])
-    const usageByName = new Map(usage.map((row) => [row.name, row]))
-    const scannable: ScannableSkill[] = []
-    const idle: ScannableSkill[] = []
-    for (const skill of listed) {
-      const body = await this.deps.readSkillBody?.(skill.name).catch(() => undefined)
-      if (body === undefined || body.trim() === '') continue
-      const item: ScannableSkill = { name: skill.name, description: skill.description, body }
-      // 闲置技能（历史 0 调用且近 7 天 0 调用）走**回收建议**分支。
-      //
-      // 逻辑冲突的根因就在这里：以前扫描只看质量、不看用量，于是给一个
-      // 从没被调用过的技能既出优化源码、又标注「建议回收」，自相矛盾。
-      // 对闲置技能来说优化源码没有意义 —— 没人用它，改好了也不会被用。
-      const stat = usageByName.get(skill.name)
-      const total = stat?.total ?? 0
-      const week = stat?.week ?? 0
-      if (total === 0 && week === 0) idle.push(item)
-      else scannable.push(item)
-    }
-
-    // 概率/额外名额只决定「哪些候选进入待审核列表」，全部候选都要先经过
-    // 正常的价值评分；过滤后仍逐条走 runPipeline，绝不自动落地任何提案。
-    const extraSlots = tuning?.extraSlots ?? {}
-    const limitFor = (kind: EvolutionProposalKind): number =>
-      MAX_SCAN_PROPOSALS + Math.min(2, Math.max(0, extraSlots[kind] ?? 0))
-    const optimizeFindings = scanAll(scannable, {
-      trashed: new Set(trash.map((row) => row.name)),
-      now: this.now(),
-      limit: limitFor('optimize'),
-    })
-    const filteredOptimize = filterByProbability(
-      optimizeFindings.map((finding) => ({ name: finding.skill.name, finding })),
-      'optimize',
-      {
-        kindProbability: tuning?.kindProbability,
-        now: this.now(),
-        enabled: tuning?.probabilityEnabled !== false,
-      },
-    )
-    const optimize = filteredOptimize.findings.map((item) => toOptimizeProposal(item.finding, this.now()))
-
-    // 闲置技能：转成「建议移入回收站」提案（不带源码、不占草稿）。
-    const trashedNames = new Set(trash.map((row) => row.name))
-    const reclaimCandidates = idle.filter((skill) => !trashedNames.has(skill.name)).slice(0, limitFor('reclaim'))
-    const filteredReclaim = filterByProbability(
-      reclaimCandidates.map((skill) => ({ name: skill.name, skill })),
-      'reclaim',
-      {
-        kindProbability: tuning?.kindProbability,
-        now: this.now(),
-        enabled: tuning?.probabilityEnabled !== false,
-      },
-    )
-    const reclaim = filteredReclaim.findings.map((item) => toReclaimProposal(item.skill, this.now()))
-
-    const suppressed = {
-      optimize: filteredOptimize.suppressedByProbability,
-      reclaim: filteredReclaim.suppressedByProbability,
-    }
-    if (suppressed.optimize > 0 || suppressed.reclaim > 0) {
-      this.deps.log?.('[dsh-skill-shelf] evolution probability suppressed ' + JSON.stringify(suppressed))
-    }
-    return [...optimize, ...reclaim]
-  }
-}
-
-/**
- * 合并轨迹提案与扫描提案，按价值分降序。
- *
- * 同一技能的优化提案只留价值分更高的一条 —— 两类发现互补但不应重复推送。
- * @param trajectory - 轨迹分析产出的提案。
- * @param scanned - 主动扫描产出的提案。
- * @returns 合并后的提案（降序）。
- */
-function mergeProposals(
-  trajectory: readonly EvolutionProposal[],
-  scanned: readonly EvolutionProposal[],
-): EvolutionProposal[] {
-  const merged = [...trajectory]
-  const optimizedSkills = new Set(trajectory.filter((item) => item.kind === 'optimize').map((item) => item.skillName))
-  for (const proposal of scanned) {
-    // 轨迹已经发现这个技能的问题：不再重复推扫描结果。
-    if (optimizedSkills.has(proposal.skillName)) continue
-    merged.push(proposal)
-  }
-  merged.sort((a, b) => (b.valueScore ?? 0) - (a.valueScore ?? 0))
-  return merged
 }
 
 /** 把异常变成一句可读的话（不拿 stack，避免泄露路径）。 */

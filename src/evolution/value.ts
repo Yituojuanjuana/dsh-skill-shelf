@@ -249,9 +249,15 @@ export interface ValueFilterResult {
  * 应用价值评分与黑名单。
  *
  * @param proposals - 待过滤提案。
+ * @param minScore - 价值分门槛（默认 MIN_VALUE_SCORE）。
+ * @param options - `blacklist: false` 时只评分不拦黑名单（模型分析推荐模式用）。
  * @returns 保留的（按分数降序，带 valueScore 字段）与丢弃明细。
  */
-export function applyValueFilter(proposals: readonly EvolutionProposal[], minScore: number = MIN_VALUE_SCORE): ValueFilterResult {
+export function applyValueFilter(
+  proposals: readonly EvolutionProposal[],
+  minScore: number = MIN_VALUE_SCORE,
+  options: { blacklist?: boolean } = {},
+): ValueFilterResult {
   const kept: EvolutionProposal[] = []
   const blockedByBlacklist: ValueFilterResult['blockedByBlacklist'] = []
   const belowThreshold: ValueFilterResult['belowThreshold'] = []
@@ -265,7 +271,7 @@ export function applyValueFilter(proposals: readonly EvolutionProposal[], minSco
       kept.push({ ...proposal, valueScore: RECLAIM_VALUE_SCORE })
       continue
     }
-    const hit = blacklistHit(proposal)
+    const hit = options.blacklist === false ? undefined : blacklistHit(proposal)
     if (hit !== undefined) {
       blockedByBlacklist.push({ skillName: proposal.skillName, reason: hit.reason })
       continue
