@@ -91,7 +91,8 @@ export function reparseMarkdown(markdown: string, sources: PipelineSources, now 
 
   let result: PipelineResult
   try {
-    result = runPipeline(markdown, sources, now)
+    // 与完整分析保持同一口径：模型分析推荐模式下不做门槛与黑名单拦截。
+    result = runPipeline(markdown, sources, now, [], { minValueScore: 0, blacklist: false })
   } catch (error) {
     return {
       ok: false,

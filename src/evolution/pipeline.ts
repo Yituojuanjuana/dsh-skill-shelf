@@ -145,7 +145,7 @@ export function runPipeline(
   now = Date.now(),
   presets: readonly EvolutionProposal[] = [],
   /** 校准后的参数（缺省即默认值）。 */
-  params?: { minValueScore?: number },
+  params?: { minValueScore?: number; blacklist?: boolean },
 ): PipelineResult {
   // presets：调用方已构造好的提案（如主动扫描结果）。
   // 它们与解析结果走完全相同的校验 / 评分 / 去重链路，不另开分支。
@@ -165,7 +165,7 @@ export function runPipeline(
   //
   // 放在统计维度之前：低价值场景不该进入后续评估（回收站/驳回都白算）。
   // 这一步同时负责按分数降序排序，高价值提案自然置顶。
-  const valued = applyValueFilter(valid, params?.minValueScore)
+  const valued = applyValueFilter(valid, params?.minValueScore, { blacklist: params?.blacklist })
   const droppedBlacklist = valued.blockedByBlacklist
   const droppedLowValue = valued.belowThreshold
 
