@@ -33,6 +33,9 @@ describe('原位写保留 birthtime / ino', () => {
     const before = await statSnapshot(file)
     const tmp = file + '.tmp'
     const original = await readFile(file, 'utf8')
+    // rename 之后 birthtime 属于这份 tmp 文件；tmp 与原文件落到同一毫秒时两者
+    // btime 相等，对比就没有意义 —— 在 CI 的快速文件系统上正好会撞上。先隔开一拍。
+    await new Promise((resolve) => setTimeout(resolve, 10))
     await writeFile(tmp, setInvocationFlags(original, { modelInvocable: true, userInvocable: false }), 'utf8')
     await rename(tmp, file)
     const after = await statSnapshot(file)
