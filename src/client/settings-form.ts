@@ -9,7 +9,7 @@
  * land keeps its drafts, so the user can correct them instead of retyping.
  */
 
-import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
+import { createSnapshotStore } from './snapshot-store.ts'
 // One definition of what a valid color/token looks like, shared with the host
 // routes that re-validate the same drafts.
 import { GITHUB_TOKEN_RE, HEX_COLOR_RE } from '../protocol.ts'
@@ -268,4 +268,3 @@ export class CardForm {
     for (const listener of this.listeners) listener()
   }
 }
-

@@ -9,7 +9,7 @@
  */
 
 import { useEffect, useState, type ReactElement } from 'react'
-import type { SnapshotStore } from '@deepseek-ai/dsh-client-store'
+import type { SnapshotStore } from './snapshot-store.ts'
 import type { InjectFace, PropsLocale, PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots'
 import type { UpdateApplyResponse, UpdateCheckResponse } from '../protocol.ts'
 import { SkillHubApi } from './api.ts'

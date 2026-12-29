@@ -71,6 +71,6 @@ describe('plugin display metadata', () => {
     // as wide as the peer ranges: a narrower floor would refuse older hosts.
     // 与 peerDependencies 的范围保持一致，并且必须覆盖当前运行的宿主
     // （0.3.0-rc.1），否则宿主会按 incompatible-version 拒收整个 bundle。
-    expect(manifest.engines.dsh).toBe('>=0.2.2-rc.3 <0.4.0-0')
+    expect(manifest.engines.dsh).toBe('>=0.2.2-rc.3 <0.5.0-0')
   })
 })
