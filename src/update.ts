@@ -23,7 +23,7 @@ import { apiHeaders, rateLimitResetAt } from './repo.ts'
 import type { UpdateCheckResponse } from './protocol.ts'
 
 /** Repository checked for releases. Keep in sync with package.json. */
-export const UPDATE_REPO = 'cheshireez/dsh-skill-shelf'
+export const UPDATE_REPO = 'Yituojuanjuana/dsh-skill-shelf'
 
 /** npm package name (the artifact users actually install). */
 export const UPDATE_PACKAGE = 'dsh-skill-shelf'

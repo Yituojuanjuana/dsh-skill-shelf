@@ -17,7 +17,7 @@ import {
   resetUpdateCache,
 } from './update.ts'
 
-const REPO = 'cheshireez/dsh-skill-shelf'
+const REPO = 'Yituojuanjuana/dsh-skill-shelf'
 
 /** A fetch stub that answers the registry and the GitHub API from separate routes. */
 function routedFetch(routes: { registry?: () => Response; github?: () => Response }): typeof fetch {
